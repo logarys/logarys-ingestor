@@ -1,5 +1,8 @@
 import {
   BadRequestException,
+  HttpException,
+  BadGatewayException,
+  ServiceUnavailableException,
   Injectable,
   Logger,
   OnModuleDestroy,
@@ -157,12 +160,10 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    await this.http.axiosRef.delete(
+    await this.storageMutation(() => this.http.axiosRef.delete(
       `${url}/pipelines/${encodeURIComponent(id)}`,
-      {
-        headers: this.authHeaders(),
-      },
-    );
+      { headers: this.authHeaders() },
+    ));
 
     this.pipelines.delete(id);
     await this.refreshAfterMutation();
@@ -292,13 +293,13 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       `create pipeline ${pipeline.id}`,
     );
 
-    const res = await this.http.axiosRef.post(
+    const res = await this.storageMutation(() => this.http.axiosRef.post(
       `${url}/pipelines`,
       payload,
       {
         headers: this.authHeaders(),
       },
-    );
+    ));
 
     return res.data as PipelineConfig;
   }
@@ -321,13 +322,13 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       `update pipeline ${id}`,
     );
 
-    const res = await this.http.axiosRef.put(
+    const res = await this.storageMutation(() => this.http.axiosRef.put(
       `${url}/pipelines/${encodeURIComponent(id)}`,
       payload,
       {
         headers: this.authHeaders(),
       },
-    );
+    ));
 
     return res.data as PipelineConfig;
   }
@@ -347,13 +348,28 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       return saved;
     }
 
-    const res = await this.http.axiosRef.post(
+    const res = await this.storageMutation(() => this.http.axiosRef.post(
       `${url}/pipelines/${encodeURIComponent(id)}/${action}`,
       {},
       { headers: this.authHeaders() },
-    );
+    ));
 
     return res.data as PipelineConfig;
+  }
+
+  private async storageMutation<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (error) {
+      const status = (error as { response?: { status?: number } })?.response?.status;
+      if (status === 400 || status === 404 || status === 409 || status === 422) {
+        throw new HttpException("Storage manager rejected the pipeline operation", status);
+      }
+      if (status === 429 || status === 503 || status === undefined) {
+        throw new ServiceUnavailableException("Storage manager is unavailable");
+      }
+      throw new BadGatewayException("Storage manager request failed");
+    }
   }
 
   private async refreshAfterMutation(): Promise<void> {
@@ -471,7 +487,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       .join(". ");
 
     this.logger.error(message);
-    throw new Error(message);
+    throw new BadRequestException(message);
   }
 
   private toStorageManagerPipeline(pipeline: PipelineConfig): PipelineConfig {

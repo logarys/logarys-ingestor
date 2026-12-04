@@ -1,5 +1,6 @@
 import {
   IsBoolean,
+  IsDefined,
   IsIn,
   IsNotEmpty,
   IsObject,
@@ -64,6 +65,7 @@ export class UpsertPipelineDto {
   @IsBoolean()
   enabled!: boolean;
 
+  @IsDefined()
   @ValidateNested()
   @Type(() => ParserDto)
   parser!: ParserDto;
@@ -78,6 +80,7 @@ export class UpsertPipelineDto {
   @Type(() => DefaultsDto)
   defaults?: DefaultsDto;
 
+  @IsDefined()
   @ValidateNested()
   @Type(() => PublishDto)
   publish!: PublishDto;
