@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   Param,
   Post,
   Put,
@@ -45,7 +46,9 @@ export class PipelineConfigController {
 
   @Get(":id")
   public getOne(@Param("id") id: string): PipelineConfig | undefined {
-    return this.pipelineService.getAllCached().find((pipeline) => pipeline.id === id);
+    return this.pipelineService
+      .getAllCached()
+      .find((pipeline) => pipeline.id === id);
   }
 
   @Post()
@@ -59,6 +62,16 @@ export class PipelineConfigController {
     @Body() dto: UpsertPipelineDto,
   ): Promise<PipelineConfig> {
     return this.pipelineService.updatePipeline(id, { ...dto, id });
+  }
+
+  @Post("reload")
+  @HttpCode(200)
+  public async reload(): Promise<{ reloaded: true; count: number }> {
+    await this.pipelineService.refresh();
+    return {
+      reloaded: true,
+      count: this.pipelineService.getAllCached().length,
+    };
   }
 
   @Post(":id/enable")

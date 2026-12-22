@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Logger, ValidationPipe } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { NestFactory } from "@nestjs/core";
@@ -18,10 +19,15 @@ process.on("unhandledRejection", (reason) => {
 });
 
 async function bootstrap(): Promise<void> {
+  const cert = process.env.LOGARYS_TLS_CERT_FILE;
+  const key = process.env.LOGARYS_TLS_KEY_FILE;
+  if (Boolean(cert) !== Boolean(key)) throw new Error("Missing HTTPS key or certificate");
+  const httpsOptions = cert && key ? { cert: readFileSync(cert), key: readFileSync(key) } : undefined;
   try {
     bootstrapLogger.log("Starting Logarys ingestor...");
 
     const app = await NestFactory.create(AppModule, {
+      httpsOptions,
       bufferLogs: false,
     });
 
@@ -49,7 +55,7 @@ async function bootstrap(): Promise<void> {
     await app.listen(port, host);
 
     bootstrapLogger.log(
-      `Logarys ingestor started successfully on http://${host}:${port}`,
+      `Logarys ingestor started successfully on ${httpsOptions ? "https" : "http"}://${host}:${port}`,
     );
   } catch (error) {
     console.error("[Bootstrap] Logarys ingestor failed to start");

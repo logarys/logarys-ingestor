@@ -35,18 +35,48 @@ export class NatsJetstreamService
       infer: true,
     })!;
 
-    this.connection = await connect({
-      servers,
-      name,
-      timeout,
-    });
+    const caFile = this.configService.get<string>("natsTlsCaFile");
+    try {
+      this.connection = await connect({
+        user: this.configService.get<string>("natsUser"),
+        pass: this.configService.get<string>("natsPassword"),
+        ...(caFile && { tls: { caFile } }),
+        servers,
+        name,
+        timeout,
+      });
+      this.jetstream = this.connection.jetstream();
+      this.jetstreamManager = await this.connection.jetstreamManager();
+      await this.ensureStream();
+    } catch (error) {
+      // Connection errors can contain the complete URI.
+      await this.connection?.close();
+      const code = (error as { code?: string })?.code;
+      throw new Error(
+        "Cannot initialize NATS JetStream" +
+          (code && /^[A-Z0-9_]{1,48}$/.test(code) ? " (" + code + ")" : ""),
+      );
+    }
 
-    this.jetstream = this.connection.jetstream();
-    this.jetstreamManager = await this.connection.jetstreamManager();
+    this.logger.log("Connected to NATS JetStream");
+  }
 
-    await this.ensureStream();
-
-    this.logger.log(`Connected to NATS at ${servers}`);
+  public async isReady(): Promise<boolean> {
+    if (
+      !this.connection ||
+      this.connection.isClosed() ||
+      this.connection.isDraining() ||
+      !this.jetstreamManager
+    ) {
+      return false;
+    }
+    try {
+      const stream = this.configService.getOrThrow<string>("natsStream");
+      await this.jetstreamManager.streams.info(stream);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public async publish(

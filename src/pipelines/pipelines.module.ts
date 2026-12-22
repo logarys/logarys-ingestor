@@ -6,7 +6,10 @@ import { PipelineService } from "./services/pipeline.service.js";
 import { SecurityModule } from "../security/security.module.js";
 
 @Module({
-  imports: [HttpModule, SecurityModule],
+  imports: [
+    HttpModule.register({ timeout: 5000, maxRedirects: 0 }),
+    SecurityModule,
+  ],
   providers: [PipelineConfigService, PipelineService],
   controllers: [PipelineConfigController],
   exports: [PipelineService],

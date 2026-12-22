@@ -1,18 +1,24 @@
 import { ForbiddenException, Injectable } from "@nestjs/common";
+import { timingSafeEqual } from "node:crypto";
 import type { Request } from "express";
 import type { PipelineConfig } from "../../pipelines/domain/pipeline-config.type.js";
 
 @Injectable()
 export class PipelineTokenService {
   public validate(request: Request, pipeline: PipelineConfig): void {
-    const security = pipeline.security ?? { mode: "none" };
+    const security = pipeline.security;
+    if (!security || !["header", "query", "none"].includes(security.mode)) {
+      throw new ForbiddenException(
+        "An explicit pipeline security mode is required",
+      );
+    }
 
     if (security.mode === "none") {
       return;
     }
 
     const expectedToken = security.token;
-    if (!expectedToken) {
+    if (typeof expectedToken !== "string" || !expectedToken.trim()) {
       throw new ForbiddenException("Pipeline token is not configured");
     }
 
@@ -21,7 +27,11 @@ export class PipelineTokenService {
         ? this.getHeaderToken(request)
         : this.getQueryToken(request);
 
-    if (!receivedToken || receivedToken !== expectedToken) {
+    if (
+      !receivedToken ||
+      Buffer.byteLength(receivedToken) !== Buffer.byteLength(expectedToken) ||
+      !timingSafeEqual(Buffer.from(receivedToken), Buffer.from(expectedToken))
+    ) {
       throw new ForbiddenException("Invalid pipeline token");
     }
   }

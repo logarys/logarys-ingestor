@@ -85,10 +85,11 @@ export class UpsertPipelineDto {
   @Type(() => PublishDto)
   publish!: PublishDto;
 
-  @IsOptional()
+  @IsDefined()
+  @IsObject()
   @ValidateNested()
   @Type(() => SecurityDto)
-  security?: SecurityDto;
+  security!: SecurityDto;
 }
 
 export class UpdateGlobalConfigDto {

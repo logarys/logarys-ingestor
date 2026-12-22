@@ -73,6 +73,8 @@ services:
       context: .
       dockerfile: Dockerfile
     image: logarys/ingestor
+    # Match the owner of the local test configuration bind mount.
+    user: "${LOGARYS_TEST_UID:-1000}:${LOGARYS_TEST_GID:-1000}"
     depends_on:
       nats:
         condition: service_healthy
@@ -95,6 +97,7 @@ services:
       NATS_TIMEOUT_MS: "5000"
       JETSTREAM_PUBLISH_TIMEOUT_MS: "5000"
       PIPELINE_CONFIG_REFRESH_MS: "500"
+      PIPELINE_IMPORT_LOCAL_ON_EMPTY: "true"
       LOG_LEVEL: "log,error"
     volumes:
       - ./.test-runtime/conf:/conf

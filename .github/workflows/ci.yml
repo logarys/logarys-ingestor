@@ -2,24 +2,53 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit
       - run: npm run build
-      - run: node --test test/loki-pipeline.test.js test/pipeline-validator-integration.test.js
-      - run: docker build .
+      - run: node --test test/hardening.test.js test/loki-pipeline.test.js test/pipeline-validator-integration.test.js
+      - name: Build production image
+        id: image
+        run: docker build --pull --tag logarys:ci .
+      - name: Verify the runtime user and production dependency set
+        run: |
+          docker run --rm --read-only --entrypoint node logarys:ci -e '
+            const fs = require("node:fs");
+            if (fs.existsSync("/usr/local/lib/node_modules/npm") || fs.existsSync("/usr/local/bin/yarn")) process.exit(1);
+            if (process.getuid() === 0 || !fs.existsSync("dist/main.js")) process.exit(1);
+            for (const name of ["typescript", "ts-node", "@nestjs/cli", "@nestjs/testing"]) {
+              if (fs.existsSync("node_modules/" + name)) throw new Error("Development dependency in image: " + name);
+            }'
       - name: Verify tag and package version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(node -p 'require("./package.json").version')
           test "${GITHUB_REF_NAME#v}" = "$version"
           node -e 'const p=require("./package.json"),l=require("./package-lock.json");if(p.version!==l.version||p.version!==l.packages[""].version)process.exit(1)'
+
+      - name: Audit locked dependencies including build tools
+        if: ${{ !cancelled() }}
+        run: npm audit --audit-level=high
+      - name: Check image OS and application dependencies for fixable high and critical issues
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: logarys:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'

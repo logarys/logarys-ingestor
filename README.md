@@ -1,395 +1,73 @@
-# logarys-ingestor
+# Logarys Ingestor
 
-NestJS HTTP ingestion service for raw logs.
+`POST /ingest/:source` selects a pipeline by its configured source, checks its producer credential, normalizes and redacts events, and publishes them to NATS JetStream. A successful response confirms broker acknowledgement. Storage Manager writes to MongoDB asynchronously.
 
-It receives raw logs over HTTP, selects a pipeline from the `source` path segment, normalizes the log with `small-log-normalizer`, then publishes exactly one JSON message per normalized log to **NATS JetStream**.
+## Try a local pipeline
 
-## Features
-
-- HTTP ingestion route: `POST /injest/:source`
-- One pipeline per source
-- Global defaults loaded from `/conf/pipelines.json`
-- Per-pipeline configuration loaded from `/conf/pipelines.d/*.json`
-- Optional token-based pipeline security
-- Log normalization through `small-log-normalizer`
-- Publication of one JSON message per normalized log to NATS JetStream
-- Pipeline management API
-- Functional tests for ingestion and pipeline configuration API
-
-## Project layout
-
-```txt
-/app
-  src/
-  conf/
-  Dockerfile
-  docker-compose.yaml
-```
-
-At runtime, the application expects:
-
-- `/conf/pipelines.json` for global defaults
-- `/conf/pipelines.d/*.json` for pipeline files
-
-## Requirements
-
-- Node.js 22+
-- npm 10+
-- NATS with JetStream enabled
-
-## Installation
+Use Node.js 24, npm, Bash, OpenSSL, jq and curl with an isolated JetStream server on loopback. Run the following in a fresh checkout. The example creates a private configuration directory and starts the service in the background.
 
 ```bash
-npm install
-```
-
-## Build
-
-```bash
+npm ci
 npm run build
+umask 077
+demo=$(mktemp -d)
+export CONF_FILE="$demo/pipelines.json" CONF_PIPELINES_DIR="$demo/pipelines.d"
+mkdir "$CONF_PIPELINES_DIR"
+printf '{"defaults":{}}\n' > "$CONF_FILE"
+export APP_HOST=127.0.0.1 APP_PORT=3000 NATS_URL=nats://127.0.0.1:4222
+export INGESTOR_API_TOKEN=$(openssl rand -hex 32)
+producer_token=$(openssl rand -hex 32)
+printf '%s' "$producer_token" | jq -Rs '{
+  id: "orders", source: "orders-api", enabled: true,
+  parser: {type: "json"},
+  publish: {subject: "logs.orders.normalized"},
+  security: {mode: "header", token: .}
+}' > "$CONF_PIPELINES_DIR/orders.json"
+node dist/main.js &
+ingestor_pid=$!
 ```
 
-## Start locally
+Wait for readiness, then send a single JSON record in the `raw` string. Keep the same shell open.
 
 ```bash
-node dist/main.js
-```
-
-## Run tests
-
-```bash
-npm test
-```
-
-The test suite builds the application and runs functional HTTP tests with a mocked JetStream publisher.
-
-## Environment variables
-
-| Variable                       |                 Default | Description                                     |
-| ------------------------------ | ----------------------: | ----------------------------------------------- |
-| `APP_HOST`                     |               `0.0.0.0` | HTTP bind host                                  |
-| `APP_PORT`                     |                  `3000` | HTTP bind port                                  |
-| `CONF_FILE`                    |  `/conf/pipelines.json` | Global pipeline config file                     |
-| `CONF_PIPELINES_DIR`           |     `/conf/pipelines.d` | Directory containing one JSON file per pipeline |
-| `NATS_URL`                     | `nats://localhost:4222` | NATS server URL                                 |
-| `NATS_CLIENT_NAME`             |      `logarys-ingestor` | NATS client name                                |
-| `NATS_TIMEOUT_MS`              |                  `5000` | NATS connection timeout                         |
-| `JETSTREAM_PUBLISH_TIMEOUT_MS` |                  `5000` | JetStream publish timeout                       |
-| `LOG_LEVEL`                    |        `log,error,warn` | Nest logger levels                              |
-
-## Configuration files
-
-### Global defaults: `/conf/pipelines.json`
-
-```json
-{
-  "defaults": {
-    "enabled": true,
-    "parser": {
-      "type": "raw"
-    },
-    "publish": {
-      "subject": "logs.normalized"
-    },
-    "security": {
-      "mode": "none"
-    }
-  }
-}
-```
-
-### Pipeline file: `/conf/pipelines.d/php-app.json`
-
-```json
-{
-  "id": "php-app",
-  "source": "php-app",
-  "enabled": true,
-  "parser": {
-    "type": "regex",
-    "pattern": "^(?<timestamp>\\S+\\s+\\S+)\\s+\\[(?<level>[A-Z]+)\\]\\s+(?<message>.*)$"
-  },
-  "defaults": {
-    "source": "php-app",
-    "host": "app-01",
-    "service": "booking-api",
-    "env": "prod"
-  },
-  "publish": {
-    "subject": "logs.php.normalized"
-  },
-  "security": {
-    "mode": "header",
-    "token": "my-secret-token"
-  }
-}
-```
-
-## Pipeline model
-
-A pipeline file supports these fields:
-
-- `id`: unique pipeline identifier
-- `source`: the route segment used by `/injest/:source`
-- `enabled`: enables or disables ingestion
-- `parser.type`: `raw`, `json`, or `regex`
-- `parser.pattern`: required for `regex`
-- `mapping`: optional mapping between regex group names and normalized field names
-- `defaults`: fallback values injected before normalization
-- `publish.subject`: NATS subject used to publish the normalized log
-- `security.mode`: `none`, `header`, or `query`
-- `security.token`: expected token when security is enabled
-
-## Ingestion API
-
-### Route
-
-```http
-POST /injest/:source
-```
-
-Example:
-
-```http
-POST /injest/php-app
-```
-
-### Request body
-
-```json
-{
-  "raw": "2026-04-23 10:15:30 [ERROR] Database connection failed",
-  "host": "override-host",
-  "metadata": {
-    "requestId": "req-123"
-  }
-}
-```
-
-Supported fields:
-
-- `raw` required
-- `source` optional override
-- `host` optional override
-- `service` optional override
-- `env` optional override
-- `metadata` optional object merged into `context.extra`
-
-### Security modes
-
-#### No security
-
-```json
-{
-  "security": {
-    "mode": "none"
-  }
-}
-```
-
-#### Header token
-
-Pipeline config:
-
-```json
-{
-  "security": {
-    "mode": "header",
-    "token": "my-secret-token"
-  }
-}
-```
-
-Request:
-
-```bash
-curl -X POST http://localhost:3000/injest/php-app \
+base=http://127.0.0.1:3000
+curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$base/health/ready"
+event_key=$(openssl rand -hex 16)
+curl -fsS "$base/ingest/orders-api" \
+  -H @<(printf 'x-token: %s\n' "$producer_token") \
+  -H "Idempotency-Key: $event_key" \
   -H 'Content-Type: application/json' \
-  -H 'X-token: my-secret-token' \
-  -d '{"raw":"2026-04-23 10:15:30 [ERROR] Database connection failed"}'
+  -d '{"raw":"{\"level\":\"error\",\"message\":\"Checkout timeout\"}"}' |
+  jq '{accepted, eventId, pipelineId, level: .normalizedLog.level}'
 ```
 
-#### Query token
+Expect `accepted: true`, a stable `eventId`, pipeline `orders` and level `ERROR`. Stop the demo with `kill "$ingestor_pid"`. Remove the private demo directory and its credentials after testing.
 
-Pipeline config:
+## Event identity and retries
 
-```json
-{
-  "security": {
-    "mode": "query",
-    "token": "my-secret-token"
-  }
-}
-```
+- Generate one opaque `Idempotency-Key` per event or batch. Alternatively send `eventId` in the outer JSON. Use 1–200 printable ASCII characters without spaces. If both are supplied, they must match. Identity is scoped to the pipeline. Without a key, a single JSON record may use an embedded `eventId`, otherwise each submission receives a fresh identity.
+- Parsers include `raw`, `json`, `regex` and `loki`. A Loki JSON push uses `streams` instead of `raw`. A keyed batch uses row positions. Unkeyed batches derive IDs from sanitized row content and occurrence. All rows are validated before publication. Split batches exceeding 1,000 rows or 1 MiB of expanded stream labels.
+- On a timeout or HTTP 503, retry the **unchanged request** with the same key and row order. A publication failure can return `confirmedCount`, `confirmedEventIds`, `unconfirmedEventId` and `remaining`. A timed-out row may have reached JetStream.
+- `Nats-Msg-Id` combines event identity and a fingerprint of sanitized content. Storage Manager checks replays against stored data. Reusing the same key for different content risks quarantine. Keep retries within the retention window.
 
-Request:
+## Configuration and security
 
-```bash
-curl -X POST 'http://localhost:3000/injest/php-app?token=my-secret-token' \
-  -H 'Content-Type: application/json' \
-  -d '{"raw":"2026-04-23 10:15:30 [ERROR] Database connection failed"}'
-```
+Set `security.mode` on each pipeline. Prefer `header` with a separate nonblank `security.token` per producer. Query tokens can leak into logs. Explicit `none` is for isolated tests. A missing or invalid producer token returns 403. An unknown or disabled source returns 409.
 
-### Success response
+The Ingestor removes `context.raw` and recognized sensitive fields before publishing or returning normalized events. It masks common credentials and email addresses. Remove secrets at the producer too. Use `LOG_STRICT_SOURCES` for a comma-separated list of configured sources requiring restricted metadata. Set a separate `LOG_EMAIL_HMAC_KEY` of at least 32 characters on all replicas only if stable email pseudonyms are needed.
 
-```json
-{
-  "accepted": true,
-  "pipelineId": "php-app",
-  "subject": "logs.php.normalized",
-  "normalizedLog": {
-    "timestamp": "2026-04-23T08:15:30.000Z",
-    "level": "ERROR",
-    "message": "Database connection failed",
-    "source": "php-app",
-    "host": "app-01",
-    "context": {
-      "service": "booking-api",
-      "env": "prod",
-      "raw": "2026-04-23 10:15:30 [ERROR] Database connection failed",
-      "extra": {
-        "requestId": "req-123"
-      }
-    }
-  }
-}
-```
+| Setting | Operational guidance |
+|---|---|
+| `LOGARYS_TLS_CERT_FILE`, `LOGARYS_TLS_KEY_FILE` | Supply both files for native HTTPS. Mount keys read-only. Expose only required ingestion routes. |
+| `NATS_URL`, `NATS_USER`, `NATS_PASSWORD`, `NATS_TLS_CA_FILE` | Require authenticated TLS in production. Set both credentials and restrict broker permissions. Align `NATS_STREAM` and `NATS_SUBJECTS` with Storage Manager, default `LOGS` and `logs.>`. |
+| `INGESTOR_API_TOKEN` | Management bearer token for `/pipelines`, `/pipelines/config`, `/pipelines/:id`, enable, disable and `POST /pipelines/reload`. Keep private. Responses may contain credentials. |
+| `STORAGE_MANAGER_URL`, `STORAGE_MANAGER_API_TOKEN` | Configure an HTTPS base URL and Storage Manager's `API_TOKEN`. Set `NODE_EXTRA_CA_CERTS` for private trust. Without remote configuration, the service uses local files. |
+| `CONF_FILE`, `CONF_PIPELINES_DIR` | The image uses `/conf/pipelines.json` and `/conf/pipelines.d`. Give each replica its own private, writable directories for UID 1000. |
 
-### Error responses
+A remote list is authoritative even when empty. Use `PIPELINE_IMPORT_LOCAL_ON_EMPTY=true` only once to seed a fresh deployment from reviewed files. An existing synchronized mirror is ineligible. Replicas poll every `PIPELINE_CONFIG_REFRESH_MS` (default 30,000). Keep it positive and below `PIPELINE_CONFIG_MAX_AGE_MS` (default 120,000). Manual reload affects one replica.
 
-- `400` invalid request body
-- `403` missing or invalid pipeline token
-- `404` pipeline not found
-- `409` pipeline disabled
+`GET /health/live` checks liveness. `GET /health/ready` requires JetStream and fresh configuration. Stale configuration blocks ingestion with 503. Keep both probes internal.
 
-## Published JetStream message
+## Tests
 
-The app publishes one JSON document per accepted log:
-
-```json
-{
-  "pipelineId": "php-app",
-  "source": "php-app",
-  "receivedAt": "2026-04-24T08:00:00.000Z",
-  "normalizedLog": {
-    "timestamp": "2026-04-23T08:15:30.000Z",
-    "level": "ERROR",
-    "message": "Database connection failed",
-    "source": "php-app",
-    "host": "app-01",
-    "context": {
-      "service": "booking-api",
-      "env": "prod",
-      "raw": "2026-04-23 10:15:30 [ERROR] Database connection failed",
-      "extra": {}
-    }
-  }
-}
-```
-
-Headers added to the published message:
-
-- `x-pipeline-id`
-- `x-source`
-- `x-log-level`
-
-## Pipeline configuration API
-
-### Global config
-
-- `GET /pipelines/config`
-- `PUT /pipelines/config`
-
-Example:
-
-```bash
-curl -X PUT http://localhost:3000/pipelines/config \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "defaults": {
-      "publish": {"subject": "logs.default"},
-      "security": {"mode": "none"}
-    }
-  }'
-```
-
-### Pipeline management
-
-- `GET /pipelines`
-- `GET /pipelines/:id`
-- `POST /pipelines`
-- `PUT /pipelines/:id`
-- `DELETE /pipelines/:id`
-- `POST /pipelines/:id/enable`
-- `POST /pipelines/:id/disable`
-
-Create pipeline example:
-
-```bash
-curl -X POST http://localhost:3000/pipelines \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "id": "nginx-access",
-    "source": "nginx-access",
-    "enabled": true,
-    "parser": {
-      "type": "regex",
-      "pattern": "^(?<message>.*)$"
-    },
-    "publish": {
-      "subject": "logs.nginx.normalized"
-    },
-    "security": {
-      "mode": "header",
-      "token": "ingest-token"
-    }
-  }'
-```
-
-## Docker
-
-### Build image
-
-```bash
-docker build -t your-dockerhub-user/logarys-ingestor:latest .
-```
-
-### Run container
-
-```bash
-docker run --rm \
-  -p 3000:3000 \
-  -e NATS_URL=nats://host.docker.internal:4222 \
-  -v $(pwd)/conf:/conf \
-  your-dockerhub-user/logarys-ingestor:latest
-```
-
-## Docker Compose
-
-The provided `docker-compose.yaml` starts:
-
-- a NATS server with JetStream enabled
-- the NestJS ingestion service
-
-Run it with:
-
-```bash
-docker compose up --build
-```
-
-## Functional tests included
-
-The repository includes functional tests covering:
-
-- successful ingestion and publication
-- token-based rejection
-- disabled pipeline rejection
-- pipeline configuration CRUD and enable/disable actions
-
-The tests run without a real NATS server by mocking the JetStream publishing service.
-
-## Notes
-
-- The route base is intentionally `/injest/:source` to match the requested contract.
-- Global config is merged first, then pipeline config, then request-level overrides.
-- Pipeline files are persisted exactly as JSON under `/conf/pipelines.d`.
+Run `npm test` in an isolated checkout with Docker Compose and a compatible sibling `../logarys-storage-manager`. The suite uses real test services, publishes development ports and removes its Compose volumes. Keep it separate from production data.

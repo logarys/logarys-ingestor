@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+export LOGARYS_TEST_UID="$(id -u)" LOGARYS_TEST_GID="$(id -g)"
 
 LOG_FILE="${TMPDIR:-/tmp}/logarys-ingestor-test-output.log"
 DOCKER_LOG_FILE="${TMPDIR:-/tmp}/logarys-ingestor-docker-output.log"
@@ -63,6 +64,7 @@ run_tests_on_host() {
   TEST_INGESTOR_API_TOKEN="functional-test-token" \
   TEST_STORAGE_MANAGER_API_TOKEN="functional-test-token" \
   node --test \
+    test/hardening.test.js \
     test/loki-pipeline.test.js \
     test/pipeline-validator-integration.test.js \
     test/ingest-http.test.js \

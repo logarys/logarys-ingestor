@@ -16,27 +16,30 @@
     "test:container": "RUN_TESTS_IN_CONTAINER=1 ./scripts/test-no-warnings.sh"
   },
   "dependencies": {
+    "@logarys/pipeline-validator": "0.2.*",
     "@nestjs/axios": "^4.0.1",
-    "@nestjs/common": "11.1.*",
+    "@nestjs/common": "^11.2.14",
     "@nestjs/config": "4.0.*",
-    "@nestjs/core": "11.1.*",
-    "@nestjs/platform-express": "11.1.*",
+    "@nestjs/core": "^11.2.14",
+    "@nestjs/platform-express": "^11.2.14",
     "axios": "^1.15.2",
     "class-transformer": "0.5.*",
     "class-validator": "0.14.*",
     "nats": "2.29.*",
     "reflect-metadata": "0.2.*",
     "rxjs": "7.8.*",
-    "small-log-normalizer": "0.1.*",
-    "@logarys/pipeline-validator": "0.2.*"
+    "small-log-normalizer": "0.1.*"
   },
   "devDependencies": {
-    "@nestjs/testing": "11.1.*",
+    "@nestjs/testing": "^11.2.14",
     "@types/express": "^5.0.6",
     "@types/node": "^24.0.0",
     "prettier": "^3.8.3",
     "supertest": "^7.1.4",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "proxy-addr": "2.0.8"
   }
 }

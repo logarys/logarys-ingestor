@@ -34,7 +34,7 @@ export class EngineFactoryService {
   private createParser(pipeline: PipelineConfig): LogParser {
     switch (pipeline.parser.type) {
       case "json":
-        return new JsonParser();
+        return new JsonWithDateParser();
       case "regex":
         return new RegexMappedParser(pipeline);
       case "loki":
@@ -43,6 +43,25 @@ export class EngineFactoryService {
       default:
         return new RawParser();
     }
+  }
+}
+
+class JsonWithDateParser extends JsonParser {
+  public override parse(input: RawLogInput): ParsedLog {
+    const parsed = super.parse(input);
+    const { date, heure, time } = parsed.extra ?? {};
+    const clock = heure ?? time;
+    // Do not guess the producer's timezone from a bare local date/time.
+    if (
+      !parsed.timestamp &&
+      typeof date === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+      typeof clock === "string" &&
+      /^\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(clock)
+    ) {
+      parsed.timestamp = date + "T" + clock;
+    }
+    return parsed;
   }
 }
 
@@ -130,10 +149,14 @@ class LokiParser implements LogParser {
     const metadata = input.metadata ?? {};
 
     const lokiTimestamp =
-      this.asString(metadata.lokiTimestampNs) ?? this.asString(metadata.lokiTimestamp);
+      this.asString(metadata.lokiTimestampNs) ??
+      this.asString(metadata.lokiTimestamp);
 
     const timestamp =
-      fields.timestamp ?? fields.time ?? fields.ts ?? this.timestampFromLokiNs(lokiTimestamp);
+      fields.timestamp ??
+      fields.time ??
+      fields.ts ??
+      this.timestampFromLokiNs(lokiTimestamp);
 
     const level = fields.level ?? fields.severity ?? fields.m_level ?? "info";
     const message =
@@ -216,4 +239,3 @@ class LokiParser implements LogParser {
     return typeof value === "string" ? value : undefined;
   }
 }
-

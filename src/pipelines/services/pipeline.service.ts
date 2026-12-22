@@ -19,6 +19,9 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PipelineService.name);
   private pipelines: Map<string, PipelineConfig> = new Map();
   private refreshTimer?: NodeJS.Timeout;
+  private refreshInFlight?: Promise<void>;
+  private refreshedAt?: number;
+  private generation = 0;
 
   public constructor(
     private readonly pipelineConfigService: PipelineConfigService,
@@ -27,13 +30,13 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
 
   public async onModuleInit(): Promise<void> {
     this.logger.log("Loading pipeline configuration...");
-  
+
     await this.initFromFileOrRemote();
-  
+
     this.logger.log(
       `Pipeline configuration loaded successfully: ${this.pipelines.size} pipeline(s) in cache`,
     );
-  
+
     this.startRefreshTimer();
   }
   public onModuleDestroy(): void {
@@ -42,66 +45,43 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /**
-   * Bootstrap rules:
-   * - storage-manager/MongoDB is the source of truth when it already has pipelines.
-   * - local files are imported only when the remote pipeline collection is empty.
-   * - when remote pipelines exist, local files are rewritten from remote config.
-   */
   public async initFromFileOrRemote(): Promise<void> {
     await this.pipelineConfigService.reload();
-  
-    const remotePipelines = await this.fetchRemote();
-  
-    this.logger.log(
-      `Storage-manager returned ${remotePipelines?.length ?? "no"} pipeline(s)`,
-    );
-  
-    if (remotePipelines && remotePipelines.length > 0) {
-      this.setPipelines(remotePipelines);
-      await this.rewriteLocalFilesFromRemote(remotePipelines);
-  
-      this.logger.log(
-        "Using storage-manager pipeline configuration as source of truth",
-      );
-  
+    const local = this.pipelineConfigService.getAll();
+    if (!this.getStorageManagerUrl()) {
+      this.setPipelines(local);
       return;
     }
-  
-    const localPipelines = this.pipelineConfigService.getAll();
-  
-    this.logger.log(`Local files contain ${localPipelines.length} pipeline(s)`);
-  
-    if (localPipelines.length > 0) {
-      await this.importToStorageManager(localPipelines);
-  
-      const reloadedRemotePipelines = await this.fetchRemote();
-      const effectivePipelines: PipelineConfig[] =
-        reloadedRemotePipelines !== null && reloadedRemotePipelines.length > 0
-          ? reloadedRemotePipelines
-          : localPipelines;
 
-      this.setPipelines(effectivePipelines);
-
-      if (reloadedRemotePipelines !== null && reloadedRemotePipelines.length > 0) {
-        await this.rewriteLocalFilesFromRemote(reloadedRemotePipelines);
-      }
-
-      this.logger.log(
-        `Imported local pipeline configuration into storage-manager: ${effectivePipelines.length} pipeline(s)`,
-      );
-  
-      return;
+    // Only an authenticated, well-formed, explicitly empty reply may seed a
+    // fresh deployment. Never restore revoked credentials from a cache file.
+    let remote = await this.fetchRemote();
+    if (
+      !remote.length &&
+      local.length &&
+      (await this.pipelineConfigService.canImportLocal())
+    ) {
+      await this.importToStorageManager(local);
+      remote = await this.fetchRemote();
     }
-  
-    this.setPipelines([]);
-  
-    this.logger.warn(
-      "No pipeline configuration found in storage-manager or local files",
-    );
+    await this.installRemote(remote);
+  }
+
+  public cacheStatus() {
+    const remote = Boolean(this.getStorageManagerUrl());
+    const ageMs =
+      this.refreshedAt === undefined ? null : Date.now() - this.refreshedAt;
+    const maxAge = Number(process.env.PIPELINE_CONFIG_MAX_AGE_MS ?? 120000);
+    return {
+      configAgeMs: remote ? ageMs : null,
+      fresh: !remote || (ageMs !== null && ageMs >= 0 && ageMs < maxAge),
+    };
   }
 
   public getPipeline(source: string): PipelineConfig | undefined {
+    if (!this.cacheStatus().fresh) {
+      throw new ServiceUnavailableException("Pipeline configuration is stale");
+    }
     return this.pipelines.get(source);
   }
 
@@ -112,14 +92,27 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
   }
 
   public async refresh(): Promise<void> {
-    const remote = await this.fetchRemote();
-
-    if (remote === null) {
+    if (!this.getStorageManagerUrl()) {
+      await this.pipelineConfigService.reload();
+      this.setPipelines(this.pipelineConfigService.getAll());
       return;
     }
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const generation = this.generation;
+    this.refreshInFlight = this.fetchRemote()
+      .then(async (remote) => {
+        if (generation === this.generation) await this.installRemote(remote);
+      })
+      .finally(() => {
+        this.refreshInFlight = undefined;
+      });
+    return this.refreshInFlight;
+  }
 
-    this.setPipelines(remote);
-    await this.rewriteLocalFilesFromRemote(remote);
+  private async installRemote(pipelines: PipelineConfig[]): Promise<void> {
+    this.setPipelines(pipelines);
+    this.refreshedAt = Date.now();
+    await this.pipelineConfigService.replacePipelines(pipelines);
   }
 
   public async createPipeline(
@@ -160,12 +153,12 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    await this.storageMutation(() => this.http.axiosRef.delete(
-      `${url}/pipelines/${encodeURIComponent(id)}`,
-      { headers: this.authHeaders() },
-    ));
+    await this.storageMutation(() =>
+      this.http.axiosRef.delete(`${url}/pipelines/${encodeURIComponent(id)}`, {
+        headers: this.authHeaders(),
+      }),
+    );
 
-    this.pipelines.delete(id);
     await this.refreshAfterMutation();
   }
 
@@ -176,10 +169,14 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
   public async saveGlobalConfig(
     config: Parameters<PipelineConfigService["saveGlobalConfig"]>[0],
   ) {
-    return this.pipelineConfigService.saveGlobalConfig(config);
+    const saved = await this.pipelineConfigService.saveGlobalConfig(config);
+    if (!this.getStorageManagerUrl())
+      this.setPipelines(this.pipelineConfigService.getAll());
+    return saved;
   }
 
   private startRefreshTimer(): void {
+    if (!this.getStorageManagerUrl()) return;
     const refreshMs = Number.parseInt(
       process.env.PIPELINE_CONFIG_REFRESH_MS ?? "30000",
       10,
@@ -201,35 +198,79 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private setPipelines(pipelines: PipelineConfig[]): void {
-    this.pipelines.clear();
-
+    const next = new Map<string, PipelineConfig>();
+    const ids = new Set<string>();
     for (const pipeline of pipelines) {
-      if (pipeline.source) {
-        this.pipelines.set(pipeline.source, pipeline);
+      if (
+        !pipeline?.id ||
+        !pipeline.source ||
+        next.has(pipeline.source) ||
+        ids.has(pipeline.id)
+      ) {
+        this.refreshedAt = undefined;
+        throw new ServiceUnavailableException(
+          "Missing or duplicate pipeline identity",
+        );
       }
+      ids.add(pipeline.id);
+      // MongoDB adds its own fields. Validate only the runtime document.
+      const {
+        id,
+        source,
+        enabled,
+        parser,
+        publish,
+        security,
+        defaults,
+        mapping,
+      } = pipeline;
+      const runtime = this.compactDeep({
+        id,
+        source,
+        enabled,
+        parser,
+        publish,
+        security,
+        defaults,
+        mapping,
+      });
+      if (
+        !security?.mode ||
+        (security.mode !== "none" &&
+          (typeof security.token !== "string" || !security.token.trim())) ||
+        !validatePipelineConfig(runtime, {
+          document: true,
+          requireDocumentFields: true,
+        }).valid
+      ) {
+        this.refreshedAt = undefined;
+        throw new ServiceUnavailableException("Invalid pipeline configuration");
+      }
+      next.set(source, pipeline);
     }
+    this.pipelines = next;
   }
 
-  private async fetchRemote(): Promise<PipelineConfig[] | null> {
-    const storageManagerUrl = this.getStorageManagerUrl();
-
-    if (!storageManagerUrl) {
-      return null;
-    }
-
+  private async fetchRemote(): Promise<PipelineConfig[]> {
     try {
       const res = await this.http.axiosRef.get(
-        `${storageManagerUrl}/pipelines`,
-        {
-          headers: this.authHeaders(),
-        },
+        `${this.getStorageManagerUrl()}/pipelines`,
+        { headers: this.authHeaders(), timeout: 5000, maxRedirects: 0 },
       );
       return this.extractPipelines(res.data);
     } catch (error) {
-      this.logger.error(
-        `Unable to fetch pipeline configuration from storage-manager: ${this.formatError(error)}`,
+      const status = (error as { response?: { status?: number } })?.response
+        ?.status;
+      if (
+        status === 401 ||
+        status === 403 ||
+        error instanceof BadGatewayException
+      ) {
+        this.refreshedAt = undefined;
+      }
+      throw new ServiceUnavailableException(
+        "Cannot refresh pipeline configuration",
       );
-      return null;
     }
   }
 
@@ -280,26 +321,24 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     pipeline: PipelineConfig,
   ): Promise<PipelineConfig> {
     const url = this.getStorageManagerUrl();
+    const payload = this.toStorageManagerPipeline(pipeline);
 
     if (!url) {
-      const saved = await this.pipelineConfigService.savePipeline(pipeline);
+      const saved = await this.pipelineConfigService.savePipeline(payload);
       this.setPipelines(this.pipelineConfigService.getAll());
       return saved;
     }
 
-    const payload = this.toStorageManagerPipeline(pipeline);
     this.assertValidStorageManagerPipeline(
       payload,
       `create pipeline ${pipeline.id}`,
     );
 
-    const res = await this.storageMutation(() => this.http.axiosRef.post(
-      `${url}/pipelines`,
-      payload,
-      {
+    const res = await this.storageMutation(() =>
+      this.http.axiosRef.post(`${url}/pipelines`, payload, {
         headers: this.authHeaders(),
-      },
-    ));
+      }),
+    );
 
     return res.data as PipelineConfig;
   }
@@ -309,26 +348,25 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     pipeline: PipelineConfig,
   ): Promise<PipelineConfig> {
     const url = this.getStorageManagerUrl();
+    const payload = this.toStorageManagerPipeline(pipeline);
 
     if (!url) {
-      const saved = await this.pipelineConfigService.savePipeline(pipeline);
+      const saved = await this.pipelineConfigService.savePipeline(payload);
       this.setPipelines(this.pipelineConfigService.getAll());
       return saved;
     }
 
-    const payload = this.toStorageManagerPipeline(pipeline);
-    this.assertValidStorageManagerPipeline(
-      payload,
-      `update pipeline ${id}`,
-    );
+    this.assertValidStorageManagerPipeline(payload, `update pipeline ${id}`);
 
-    const res = await this.storageMutation(() => this.http.axiosRef.put(
-      `${url}/pipelines/${encodeURIComponent(id)}`,
-      payload,
-      {
-        headers: this.authHeaders(),
-      },
-    ));
+    const res = await this.storageMutation(() =>
+      this.http.axiosRef.put(
+        `${url}/pipelines/${encodeURIComponent(id)}`,
+        payload,
+        {
+          headers: this.authHeaders(),
+        },
+      ),
+    );
 
     return res.data as PipelineConfig;
   }
@@ -348,11 +386,13 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       return saved;
     }
 
-    const res = await this.storageMutation(() => this.http.axiosRef.post(
-      `${url}/pipelines/${encodeURIComponent(id)}/${action}`,
-      {},
-      { headers: this.authHeaders() },
-    ));
+    const res = await this.storageMutation(() =>
+      this.http.axiosRef.post(
+        `${url}/pipelines/${encodeURIComponent(id)}/${action}`,
+        {},
+        { headers: this.authHeaders() },
+      ),
+    );
 
     return res.data as PipelineConfig;
   }
@@ -361,10 +401,21 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     try {
       return await operation();
     } catch (error) {
-      const status = (error as { response?: { status?: number } })?.response?.status;
-      if (status === 400 || status === 404 || status === 409 || status === 422) {
-        throw new HttpException("Storage manager rejected the pipeline operation", status);
+      const status = (error as { response?: { status?: number } })?.response
+        ?.status;
+      if (
+        status === 400 ||
+        status === 404 ||
+        status === 409 ||
+        status === 422
+      ) {
+        throw new HttpException(
+          "Storage manager rejected the pipeline operation",
+          status,
+        );
       }
+      this.generation++;
+      this.refreshedAt = undefined;
       if (status === 429 || status === 503 || status === undefined) {
         throw new ServiceUnavailableException("Storage manager is unavailable");
       }
@@ -373,29 +424,12 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async refreshAfterMutation(): Promise<void> {
-    const remote = await this.fetchRemote();
-
-    if (remote !== null) {
-      this.setPipelines(remote);
-      await this.rewriteLocalFilesFromRemote(remote);
-      return;
-    }
-
-    await this.pipelineConfigService.reload();
-    this.setPipelines(this.pipelineConfigService.getAll());
-  }
-
-  private async rewriteLocalFilesFromRemote(
-    pipelines: PipelineConfig[],
-  ): Promise<void> {
-    try {
-      await this.pipelineConfigService.replacePipelines(pipelines);
-    } catch (error) {
-      this.logger.error(
-        `Unable to rewrite local pipeline files from storage-manager configuration: ${this.formatError(error)}`,
-      );
-      throw error;
-    }
+    if (!this.getStorageManagerUrl()) return;
+    // A GET started before this mutation cannot confirm the new permissions.
+    this.generation++;
+    this.refreshedAt = undefined;
+    if (this.refreshInFlight) await this.refreshInFlight.catch(() => undefined);
+    await this.refresh();
   }
 
   private validatePipelineDocumentForStorage(
@@ -403,19 +437,21 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     context: string,
   ): PipelineConfig {
     const documentErrors: string[] = [];
-  
+
     if (!pipeline.id || typeof pipeline.id !== "string") {
       documentErrors.push("$.id: id is required and must be a string");
     }
-  
+
     if (!pipeline.source || typeof pipeline.source !== "string") {
       documentErrors.push("$.source: source is required and must be a string");
     }
-  
+
     if (typeof pipeline.enabled !== "boolean") {
-      documentErrors.push("$.enabled: enabled is required and must be a boolean");
+      documentErrors.push(
+        "$.enabled: enabled is required and must be a boolean",
+      );
     }
-  
+
     const runtimeConfig = {
       parser: pipeline.parser,
       mapping: pipeline.mapping,
@@ -426,31 +462,27 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       publish: pipeline.publish ?? {
         subject: `logs.${pipeline.source}.normalized`,
       },
-      security: pipeline.security ?? {
-        mode: "none",
-      },
+      security: pipeline.security,
     };
-  
-    const validation = validatePipelineConfig(
-      this.compactDeep(runtimeConfig),
-    );
-      
+
+    const validation = validatePipelineConfig(this.compactDeep(runtimeConfig));
+
     const validationErrors = validation.valid
       ? []
       : validation.errors.map((error) => `${error.path}: ${error.message}`);
-  
+
     const errors = [...documentErrors, ...validationErrors];
-  
+
     if (errors.length > 0) {
       const message = `Invalid pipeline configuration before storage-manager import (${context}). errors: ${errors.join(
         " | ",
       )}`;
-  
+
       this.logger.error(message);
-  
+
       throw new BadRequestException(message);
     }
-  
+
     return pipeline;
   }
 
@@ -458,13 +490,10 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     pipeline: PipelineConfig,
     context: string,
   ): void {
-    const result = validatePipelineConfig(
-      pipeline,
-      {
-        document: true,
-        requireDocumentFields: true,
-      },
-    );
+    const result = validatePipelineConfig(pipeline, {
+      document: true,
+      requireDocumentFields: true,
+    });
 
     if (result.valid) {
       return;
@@ -491,6 +520,14 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private toStorageManagerPipeline(pipeline: PipelineConfig): PipelineConfig {
+    if (
+      !pipeline.security?.mode ||
+      (pipeline.security.mode !== "none" && !pipeline.security.token?.trim())
+    ) {
+      throw new BadRequestException(
+        "Explicit pipeline security configuration is required",
+      );
+    }
     const parser = pipeline.parser as PipelineConfig["parser"] & {
       regex?: string;
     };
@@ -513,8 +550,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
         pipeline.defaults?.env ??
         (
           pipeline.defaults as
-            | (PipelineConfig["defaults"] & { environment?: string })
-            | undefined
+            (PipelineConfig["defaults"] & { environment?: string }) | undefined
         )?.environment,
     });
 
@@ -532,7 +568,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
           pipeline.publish?.subject ?? `logs.${pipeline.source}.normalized`,
       },
       security: this.compactDeep({
-        mode: pipeline.security?.mode ?? "none",
+        mode: pipeline.security.mode,
         token: pipeline.security?.token,
       }),
     }) as PipelineConfig;
@@ -555,7 +591,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     if (Array.isArray(value)) {
       return value.map((item) => this.compactDeep(item)) as T;
     }
-  
+
     if (value && typeof value === "object") {
       return Object.fromEntries(
         Object.entries(value as Record<string, unknown>)
@@ -563,7 +599,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
           .map(([key, item]) => [key, this.compactDeep(item)]),
       ) as T;
     }
-  
+
     return value;
   }
 
@@ -599,7 +635,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (!payload || typeof payload !== "object") {
-      return [];
+      throw new BadGatewayException("Invalid pipeline configuration response");
     }
 
     const candidate = payload as {
@@ -620,7 +656,7 @@ export class PipelineService implements OnModuleInit, OnModuleDestroy {
       return candidate.data as PipelineConfig[];
     }
 
-    return [];
+    throw new BadGatewayException("Invalid pipeline configuration response");
   }
 
   private formatError(error: unknown): string {

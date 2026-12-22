@@ -15,6 +15,9 @@ export default () => ({
   confPipelinesDir: process.env.CONF_PIPELINES_DIR ?? "./conf/pipelines.d",
 
   natsUrl: process.env.NATS_URL ?? "nats://127.0.0.1:4222",
+  natsUser: process.env.NATS_USER,
+  natsPassword: process.env.NATS_PASSWORD,
+  natsTlsCaFile: process.env.NATS_TLS_CA_FILE,
   natsClientName: process.env.NATS_CLIENT_NAME ?? "logarys-ingestor",
   natsStream: process.env.NATS_STREAM ?? "LOGS",
   natsSubjects: process.env.NATS_SUBJECTS ?? "logs.>",
